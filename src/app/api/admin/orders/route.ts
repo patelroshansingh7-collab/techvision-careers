@@ -3,9 +3,10 @@ import { prisma } from "@/lib/prisma";
 import { generateCertNo } from "@/lib/cert-id";
 import { memoryStore } from "@/lib/store";
 import { sendCertificateIssuedNotifications } from "@/lib/email";
+import { processCertificateJob } from "@/lib/cert-queue";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 30;
+export const maxDuration = 60;
 
 export async function GET(req: NextRequest) {
   try {
@@ -157,35 +158,27 @@ export async function POST(req: NextRequest) {
         amountINR: Number(body.amountINR) || 149,
         paymentStatus: body.paymentStatus || (body.issueCertificate ? "PAID" : "PENDING"),
         utrNumber: body.utrNumber,
-        issueCertificate: body.issueCertificate ?? true,
+        issueCertificate: (body.paymentStatus || (body.issueCertificate ? "PAID" : "PENDING")) === "PAID",
       });
 
-      if (newEnr.certificate && newEnr.userEmail) {
+      await memoryStore.patchEnrollmentToCloud(newEnr).catch(() => {});
+
+      if (newEnr.paymentStatus === "PAID") {
         try {
-          await sendCertificateIssuedNotifications({
-            userName: newEnr.userName,
-            userEmail: newEnr.userEmail,
-            courseTitle: newEnr.course?.title || "Engineering Internship Course",
-            orderId: newEnr.orderId,
-            certNo: newEnr.certificate.certNo,
-            startDate: newEnr.startDate,
-            endDate: newEnr.endDate,
-            notifyAdmin: false,
-          });
+          await processCertificateJob(newEnr.orderId, { forceImmediate: true });
         } catch (e) {
           console.error("Direct add student cert email error:", e);
         }
       }
 
-      await memoryStore.patchEnrollmentToCloud(newEnr).catch(() => {});
-      await memoryStore.syncToCloud().catch(() => {});
+      memoryStore.syncToCloud().catch(() => {});
 
       return NextResponse.json({
         success: true,
         message: `Student ${newEnr.userName} registered successfully! Order ID: ${newEnr.orderId}${
           newEnr.certificate ? ` (Certificate: ${newEnr.certificate.certNo})` : ""
         }`,
-        order: newEnr,
+        order: memoryStore.getEnrollmentByOrderId(newEnr.orderId) || newEnr,
       });
     }
 
@@ -299,81 +292,36 @@ export async function POST(req: NextRequest) {
         console.warn("Prisma approval bypassed on serverless:", dbErr);
       }
 
-      // 6. Sync updated certificate immediately to cloud storage
+      // 6. Sync PAID & certificate record to cloud storage before running email delivery job
       if (memEnr) {
         await memoryStore.patchEnrollmentToCloud(memEnr).catch(() => {});
       }
-      await memoryStore.syncToCloud().catch(() => {});
 
-      // 7. Send certificate ready email with PDF attachment if not already delivered
-      let emailResult: { success: boolean; recipient?: string; messageId?: string; error?: string } = {
-        success: Boolean(memEnr?.emailSentAt || memEnr?.emailDeliveryStatus === "SENT"),
-        recipient: memEnr?.userEmail,
-        messageId: memEnr?.emailMessageId || undefined,
-        error: undefined,
-      };
+      // 7. Generate PDF & deliver certificate email (with duplicate guard + up to 3 retries)
+      let emailSent = Boolean(memEnr?.emailSentAt || memEnr?.emailDeliveryStatus === "SENT");
       const studentEmail = memEnr?.userEmail || incomingOrder?.user?.email || incomingOrder?.userEmail;
-      const alreadyEmailed = Boolean(memEnr?.emailSentAt || memEnr?.emailDeliveryStatus === "SENT");
 
-      if (memEnr && studentEmail && certNo && !alreadyEmailed) {
+      if (memEnr && !emailSent) {
         try {
-          emailResult = await sendCertificateIssuedNotifications({
-            userName: memEnr.userName,
-            userEmail: studentEmail,
-            courseTitle: memEnr.course?.title || "Engineering Internship Course",
-            orderId: memEnr.orderId,
-            certNo,
-            startDate: memEnr.startDate,
-            endDate: memEnr.endDate,
-            issuedAt: memEnr.certificate?.issuedAt,
-            mode: memEnr.mode,
-            notifyAdmin: false,
-          });
-          if (emailResult.success) {
-            const now = new Date();
-            memoryStore.updateDeliveryStatus(memEnr.orderId, {
-              certificateStatus: "EMAIL_SENT",
-              emailDeliveryStatus: "SENT",
-              emailSentAt: now.toISOString(),
-              emailMessageId: emailResult.messageId || null,
-              lastEmailError: null,
-            });
-            await memoryStore.patchEnrollmentToCloud(memEnr).catch(() => {});
-            await memoryStore.syncToCloud().catch(() => {});
-            try {
-              await prisma.enrollment.update({
-                where: { orderId: memEnr.orderId },
-                data: {
-                  certificateStatus: "EMAIL_SENT",
-                  emailDeliveryStatus: "SENT",
-                  emailSentAt: now,
-                  emailMessageId: emailResult.messageId || null,
-                },
-              });
-              await prisma.certificateJob.updateMany({
-                where: { orderId: memEnr.orderId },
-                data: {
-                  status: "EMAIL_SENT",
-                  certNo,
-                  emailSentAt: now,
-                  emailMessageId: emailResult.messageId || null,
-                },
-              });
-            } catch (e) {}
-          }
+          const jobResult = await processCertificateJob(memEnr.orderId, { forceImmediate: true });
+          emailSent = jobResult.status === "EMAIL_SENT";
+          if (jobResult.certNo) certNo = jobResult.certNo;
+          memEnr = memoryStore.getEnrollmentByOrderId(memEnr.orderId) || memEnr;
         } catch (e: any) {
           console.error("Certificate issued email error:", e);
         }
       }
 
+      memoryStore.syncToCloud().catch(() => {});
+
       return NextResponse.json({
         success: true,
         message: `Order #${orderId} verified and Certificate #${certNo} generated successfully!${
-          emailResult.success ? ` Official email delivered to student (${studentEmail}).` : ""
+          emailSent ? ` Official PDF certificate delivered to student (${studentEmail}).` : ""
         }`,
         certNo,
         order: memEnr,
-        emailSent: emailResult.success,
+        emailSent,
       });
     }
 

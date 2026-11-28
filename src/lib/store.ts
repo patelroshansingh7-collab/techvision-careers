@@ -485,13 +485,6 @@ export const memoryStore = {
     const end = new Date(start);
     end.setDate(end.getDate() + (courseStatic.durationDays || 30));
 
-    const delaySeconds = Math.max(
-      1,
-      parseInt(process.env.AUTO_CERT_DELAY_SECONDS || "120", 10) || 120
-    );
-    const scheduledAt =
-      data.scheduledDeliveryAt || new Date(Date.now() + delaySeconds * 1000).toISOString();
-
     const enrollment: StoredEnrollment = {
       id: `enr_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
       orderId,
@@ -507,12 +500,12 @@ export const memoryStore = {
       amountINR: courseStatic.priceINR || 149,
       paymentStatus: "PENDING",
       certificateStatus: "PROCESSING",
-      emailDeliveryStatus: "QUEUED",
+      emailDeliveryStatus: "PENDING",
       emailRetryCount: 0,
       maxEmailRetries: 3,
       lastEmailError: null,
       emailMessageId: null,
-      scheduledDeliveryAt: scheduledAt,
+      scheduledDeliveryAt: data.scheduledDeliveryAt ?? null,
       certificateGeneratedAt: null,
       emailSentAt: null,
       lor: true,

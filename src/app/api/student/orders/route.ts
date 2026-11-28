@@ -7,6 +7,9 @@ export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
 function resolveCertificateStatus(order: any): string {
+  const pStatus = (order.paymentStatus || "").toUpperCase();
+  const isVerified = pStatus === "PAID" || pStatus === "MANUAL_APPROVED" || Boolean(order.certificate);
+  if (!isVerified) return "PROCESSING";
   if (order.certificateStatus) return order.certificateStatus;
   if (order.emailSentAt || order.emailDeliveryStatus === "SENT") return "EMAIL_SENT";
   if (order.certificate) return "CERTIFICATE_GENERATED";

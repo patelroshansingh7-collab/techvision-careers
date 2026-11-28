@@ -281,6 +281,26 @@ export async function processCertificateJob(
       return { success: false, status: "NOT_FOUND", orderId, error: "Order not found" };
     }
 
+    // STRICT ADMIN VERIFICATION GATE:
+    // Never generate or email a certificate unless Admin has verified/approved the registration
+    const memPayStatus = (memEnr?.paymentStatus || "").toUpperCase();
+    const dbPayStatus = (dbEnrollment?.paymentStatus || "").toUpperCase();
+    const isAdminVerified =
+      memPayStatus === "PAID" ||
+      memPayStatus === "MANUAL_APPROVED" ||
+      dbPayStatus === "PAID" ||
+      dbPayStatus === "MANUAL_APPROVED";
+
+    if (!isAdminVerified) {
+      return {
+        success: false,
+        status: "AWAITING_ADMIN_VERIFICATION",
+        orderId,
+        skipped: true,
+        error: "Admin verification is required before generating or emailing certificate.",
+      };
+    }
+
     // Check duplicate email guard BEFORE doing any work
     const alreadySent =
       dbEnrollment?.emailDeliveryStatus === "SENT" ||
@@ -590,6 +610,9 @@ export async function processDueCertificateJobs(filterEmailOrQuery?: string): Pr
       where: {
         status: { in: ["PROCESSING", "CERTIFICATE_GENERATED"] },
         scheduledAt: { lte: new Date(now) },
+        enrollment: {
+          paymentStatus: { in: ["PAID", "MANUAL_APPROVED"] },
+        },
         ...(filterEmailOrQuery
           ? {
               OR: [
@@ -609,12 +632,17 @@ export async function processDueCertificateJobs(filterEmailOrQuery?: string): Pr
     }
   } catch (e) {}
 
-  // 2. Check Memory Store / Cloud Bins
+  // 2. Check Memory Store / Cloud Bins (Only Admin-verified PAID enrollments)
   try {
     await memoryStore.syncFromCloud().catch(() => {});
     const all = memoryStore.getAllEnrollments();
     const cleanFilter = (filterEmailOrQuery || "").toLowerCase().trim();
     for (const enr of all) {
+      const pStatus = (enr.paymentStatus || "").toUpperCase();
+      if (pStatus !== "PAID" && pStatus !== "MANUAL_APPROVED") {
+        continue;
+      }
+
       if (cleanFilter) {
         const match =
           enr.userEmail?.toLowerCase() === cleanFilter ||

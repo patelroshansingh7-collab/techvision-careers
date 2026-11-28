@@ -133,8 +133,8 @@ export default function GenerateCertificatePage({
     );
   }
 
-  // 1. IF NOT PAID & NO CERT GENERATED YET -> PROMPT PAYMENT
-  if (!orderInfo || (orderInfo.paymentStatus === "PENDING" && !certData)) {
+  // 1. IF NOT PAID & NO PROOF SUBMITTED -> PROMPT PAYMENT
+  if (!orderInfo || orderInfo.paymentStatus === "PENDING") {
     return (
       <div className="py-20 max-w-lg mx-auto px-4 text-center space-y-6">
         <div className="w-16 h-16 rounded-3xl bg-amber-950/80 border border-amber-700 text-amber-400 flex items-center justify-center mx-auto shadow-2xl">

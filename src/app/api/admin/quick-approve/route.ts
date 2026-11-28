@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { memoryStore } from "@/lib/store";
-import { sendCertificateIssuedNotifications } from "@/lib/email";
+import { processCertificateJob } from "@/lib/cert-queue";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
@@ -108,9 +109,9 @@ export async function GET(req: NextRequest) {
 
   const alreadyPaid = enr.paymentStatus === "PAID" && !!enr.certificate;
 
-  // 4. Issue Certificate if not already paid
+  // 4. Issue Certificate & dispatch PDF email after Admin verification
   let certNo = enr.certificate?.certNo || "";
-  if (!alreadyPaid) {
+  if (!alreadyPaid || (enr.emailDeliveryStatus !== "SENT" && !enr.emailSentAt)) {
     const updated = memoryStore.approveAndIssueCertificate(orderId);
     if (updated && updated.certificate) {
       certNo = updated.certificate.certNo;
@@ -125,24 +126,16 @@ export async function GET(req: NextRequest) {
       });
     } catch (e) {}
 
-    // Send certificate issued email notification to student
-    if (certNo && enr.userEmail) {
-      try {
-        await sendCertificateIssuedNotifications({
-          userName: enr.userName,
-          userEmail: enr.userEmail,
-          courseTitle: enr.course.title,
-          orderId: enr.orderId,
-          certNo,
-          startDate: enr.startDate,
-          endDate: enr.endDate,
-        });
-      } catch (e) {
-        console.error("Student cert email error:", e);
-      }
+    await memoryStore.patchEnrollmentToCloud(enr).catch(() => {});
+
+    // Generate PDF certificate + email with retry & duplicate protection
+    try {
+      const jobRes = await processCertificateJob(enr.orderId, { forceImmediate: true });
+      if (jobRes.certNo) certNo = jobRes.certNo;
+    } catch (e) {
+      console.error("Student cert email error:", e);
     }
 
-    // Sync state to cloud bins
     await memoryStore.syncToCloud().catch(() => {});
   }
 

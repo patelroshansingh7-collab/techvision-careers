@@ -298,11 +298,40 @@ export default function DashboardPage() {
               {orders.map((order) => {
                 const hasCert = !!order.certificate;
                 const certNo = order.certificate?.certNo;
+                const isAdminVerified =
+                  order.paymentStatus === "PAID" ||
+                  order.paymentStatus === "MANUAL_APPROVED" ||
+                  hasCert;
                 const rawStatus =
                   order.certificateStatus ||
                   (hasCert ? (order.emailSentAt ? "EMAIL_SENT" : "CERTIFICATE_GENERATED") : "PROCESSING");
 
                 const statusConfig = (() => {
+                  if (!isAdminVerified) {
+                    if (order.paymentStatus === "REJECTED") {
+                      return {
+                        label: "Payment Rejected",
+                        subtext: "Payment proof could not be verified. Please re-upload proof.",
+                        badgeClass: "bg-rose-950/90 text-rose-300 border-rose-700/80",
+                        dotClass: "bg-rose-400",
+                      };
+                    }
+                    if (order.paymentStatus === "SUBMITTED") {
+                      return {
+                        label: "Processing",
+                        subtext: "Payment proof submitted — awaiting Admin verification before sending certificate.",
+                        badgeClass: "bg-amber-950/90 text-amber-300 border-amber-700/80",
+                        dotClass: "bg-amber-400 animate-pulse",
+                      };
+                    }
+                    return {
+                      label: "Processing",
+                      subtext: "Pending payment & Admin verification. Certificate emails after Admin approval.",
+                      badgeClass: "bg-amber-950/90 text-amber-300 border-amber-700/80",
+                      dotClass: "bg-amber-400",
+                    };
+                  }
+
                   switch (rawStatus) {
                     case "EMAIL_SENT":
                       return {
@@ -324,14 +353,14 @@ export default function DashboardPage() {
                         subtext:
                           order.emailRetryCount > 0
                             ? `Retrying email delivery (attempt ${order.emailRetryCount}/3)...`
-                            : "Certificate ready — emailing PDF attachment shortly...",
+                            : "Certificate verified & ready — emailing PDF attachment...",
                         badgeClass: "bg-cyan-950/90 text-cyan-300 border-cyan-700/80",
                         dotClass: "bg-cyan-400 animate-pulse",
                       };
                     default:
                       return {
                         label: "Processing",
-                        subtext: "Auto-generating certificate & scheduling email (2–5 mins)...",
+                        subtext: "Admin verified — generating PDF certificate & sending email...",
                         badgeClass: "bg-amber-950/90 text-amber-300 border-amber-700/80",
                         dotClass: "bg-amber-400 animate-pulse",
                       };
@@ -374,7 +403,7 @@ export default function DashboardPage() {
                       <div>
                         <span className="text-slate-500 block text-[10px]">Certificate ID</span>
                         <span className="text-brand-gold-light font-mono font-bold">
-                          {certNo || "Generating..."}
+                          {certNo || (isAdminVerified ? "Generating..." : "Pending Admin Verification")}
                         </span>
                       </div>
                       <div className="col-span-2 pt-2 mt-1 border-t border-slate-800/70 flex items-center justify-between gap-2">
