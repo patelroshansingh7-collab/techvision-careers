@@ -46,8 +46,35 @@ export async function GET(req: NextRequest) {
     const certIndex = new Map<string, string>(); // certNo -> orderId
     const identityIndex = new Map<string, string>(); // studentName|courseSlug -> orderId
 
+    const payRank: Record<string, number> = { PENDING: 1, SUBMITTED: 2, REJECTED: 3, PAID: 4, MANUAL_APPROVED: 4 };
+    const certRank: Record<string, number> = { PROCESSING: 1, CERTIFICATE_GENERATED: 2, EMAIL_DELIVERY_FAILED: 3, EMAIL_SENT: 4 };
+
     function addOrder(order: any) {
       if (!order || !order.orderId) return;
+
+      const existingSameOrder = orderMap.get(order.orderId);
+      if (existingSameOrder) {
+        const mergedPay =
+          (payRank[order.paymentStatus] || 0) >= (payRank[existingSameOrder.paymentStatus] || 0)
+            ? order.paymentStatus
+            : existingSameOrder.paymentStatus;
+        const mergedCertStatus =
+          (certRank[order.certificateStatus] || 0) >= (certRank[existingSameOrder.certificateStatus] || 0)
+            ? order.certificateStatus
+            : existingSameOrder.certificateStatus;
+        orderMap.set(order.orderId, {
+          ...existingSameOrder,
+          ...order,
+          paymentStatus: mergedPay,
+          certificateStatus: mergedCertStatus,
+          utrNumber: order.utrNumber || existingSameOrder.utrNumber,
+          paymentScreenshot: order.paymentScreenshot || existingSameOrder.paymentScreenshot,
+          paymentLink: order.paymentLink || existingSameOrder.paymentLink,
+          certificate: order.certificate || existingSameOrder.certificate,
+          emailSentAt: order.emailSentAt || existingSameOrder.emailSentAt,
+        });
+        return;
+      }
 
       const certNo = order.certificate?.certNo;
       const studentName = (order.userName || "").toLowerCase().trim();
@@ -117,7 +144,10 @@ export async function GET(req: NextRequest) {
       (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
     );
 
-    return NextResponse.json({ success: true, enrollments });
+    return NextResponse.json(
+      { success: true, enrollments },
+      { headers: { "Cache-Control": "no-store, no-cache, must-revalidate" } }
+    );
   } catch (error) {
     console.error("Admin orders error:", error);
     return NextResponse.json(

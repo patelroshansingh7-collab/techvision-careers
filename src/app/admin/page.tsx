@@ -173,14 +173,17 @@ export default function AdminDashboardPage() {
     }
   }, []);
 
-  // Real-time background polling (every 8 seconds for instant enrollment detection)
+  // Real-time background polling (every 4 seconds + instant refresh on tab focus)
   useEffect(() => {
     if (!isAuthorized) return;
-    const interval = setInterval(async () => {
+    const pollOrders = async () => {
       try {
         const [ordersRes, emailRes] = await Promise.all([
-          fetch("/api/admin/orders", { headers: { "x-admin-key": "tv_secret_admin_session_valid" } }),
-          fetch("/api/admin/email-settings"),
+          fetch(`/api/admin/orders?_t=${Date.now()}`, {
+            cache: "no-store",
+            headers: { "x-admin-key": "tv_secret_admin_session_valid" },
+          }),
+          fetch(`/api/admin/email-settings?_t=${Date.now()}`, { cache: "no-store" }),
         ]);
         const ordersData = await ordersRes.json();
         const emailData = await emailRes.json();
@@ -212,18 +215,34 @@ export default function AdminDashboardPage() {
           if (typeof emailData.unreadCount === "number") setUnreadCount(emailData.unreadCount);
         }
       } catch (err) {}
-    }, 8000);
+    };
 
-    return () => clearInterval(interval);
+    const interval = setInterval(pollOrders, 4000);
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === "visible") {
+        pollOrders();
+      }
+    };
+    window.addEventListener("focus", onFocusOrVisible);
+    document.addEventListener("visibilitychange", onFocusOrVisible);
+
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener("focus", onFocusOrVisible);
+      document.removeEventListener("visibilitychange", onFocusOrVisible);
+    };
   }, [isAuthorized, soundEnabled]);
 
   const fetchAdminData = async () => {
     setLoading(true);
     try {
       const [statsRes, ordersRes, emailRes] = await Promise.all([
-        fetch("/api/admin/stats"),
-        fetch("/api/admin/orders", { headers: { "x-admin-key": "tv_secret_admin_session_valid" } }),
-        fetch("/api/admin/email-settings"),
+        fetch(`/api/admin/stats?_t=${Date.now()}`, { cache: "no-store" }),
+        fetch(`/api/admin/orders?_t=${Date.now()}`, {
+          cache: "no-store",
+          headers: { "x-admin-key": "tv_secret_admin_session_valid" },
+        }),
+        fetch(`/api/admin/email-settings?_t=${Date.now()}`, { cache: "no-store" }),
       ]);
 
       const statsData = await statsRes.json();
@@ -718,9 +737,7 @@ export default function AdminDashboardPage() {
     (o) => o.paymentStatus === "PAID" || o.paymentStatus === "MANUAL_APPROVED"
   );
   const pendingOrders = orders.filter(
-    (o) =>
-      o.paymentStatus === "SUBMITTED" ||
-      (o.paymentStatus === "PENDING" && (Boolean(o.paymentScreenshot) || Boolean(o.utrNumber)))
+    (o) => o.paymentStatus === "SUBMITTED" || o.paymentStatus === "PENDING"
   );
   const activeCertificatesList = orders.filter((o) => o.certificate && !o.certificate.revoked);
   const revokedCertificatesList = orders.filter((o) => o.certificate && o.certificate.revoked);
@@ -733,6 +750,7 @@ export default function AdminDashboardPage() {
     const term = searchTerm.toLowerCase();
     return (
       o.userName.toLowerCase().includes(term) ||
+      (o.user?.email || "").toLowerCase().includes(term) ||
       o.orderId.toLowerCase().includes(term) ||
       (o.utrNumber || "").toLowerCase().includes(term) ||
       (o.certificate?.certNo || "").toLowerCase().includes(term) ||
@@ -1483,17 +1501,36 @@ export default function AdminDashboardPage() {
                       </div>
                     </td>
                     <td className="p-3">
-                      <span
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                          isPaid
-                            ? "bg-emerald-950 text-emerald-400 border border-emerald-800"
-                            : order.paymentStatus === "SUBMITTED"
-                            ? "bg-amber-950 text-amber-300 border border-amber-700"
-                            : "bg-slate-950 text-slate-400 border border-slate-800"
-                        }`}
-                      >
-                        {order.paymentStatus}
-                      </span>
+                      <div className="space-y-1">
+                        <span
+                          className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                            isPaid
+                              ? "bg-emerald-950 text-emerald-400 border border-emerald-800"
+                              : order.paymentStatus === "SUBMITTED"
+                              ? "bg-amber-950 text-amber-300 border border-amber-700"
+                              : "bg-slate-950 text-slate-400 border border-slate-800"
+                          }`}
+                        >
+                          {order.paymentStatus}
+                        </span>
+                        {cert && (
+                          <span
+                            className={`block text-[9px] font-semibold ${
+                              order.certificateStatus === "EMAIL_SENT"
+                                ? "text-emerald-400"
+                                : order.certificateStatus === "EMAIL_DELIVERY_FAILED"
+                                ? "text-rose-400"
+                                : "text-cyan-400"
+                            }`}
+                          >
+                            {order.certificateStatus === "EMAIL_SENT"
+                              ? "✉ Email Sent"
+                              : order.certificateStatus === "EMAIL_DELIVERY_FAILED"
+                              ? "⚠ Email Failed"
+                              : "📄 Cert Ready"}
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="p-3 font-mono text-[11px]">
                       {cert ? (

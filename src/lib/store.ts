@@ -138,6 +138,13 @@ const CERT_STATUS_RANK: Record<string, number> = {
   EMAIL_SENT: 4,
 };
 
+const PAYMENT_STATUS_RANK: Record<string, number> = {
+  PENDING: 1,
+  SUBMITTED: 2,
+  REJECTED: 3,
+  PAID: 4,
+};
+
 function mergeEnrollmentIntoMemory(item: StoredEnrollment) {
   if (!item || !item.orderId) return;
   const existing = globalStore.tv_enrollments.get(item.orderId);
@@ -152,7 +159,11 @@ function mergeEnrollmentIntoMemory(item: StoredEnrollment) {
     } else if (!existing.certificate && item.certificate) {
       existing.certificate = item.certificate;
     }
-    if (item.paymentStatus === "PAID") existing.paymentStatus = "PAID";
+    const curPayRank = PAYMENT_STATUS_RANK[existing.paymentStatus || "PENDING"] || 1;
+    const inPayRank = PAYMENT_STATUS_RANK[item.paymentStatus || "PENDING"] || 1;
+    if (inPayRank > curPayRank && item.paymentStatus) {
+      existing.paymentStatus = item.paymentStatus;
+    }
     if (!existing.utrNumber && item.utrNumber) existing.utrNumber = item.utrNumber;
     if (!existing.paymentScreenshot && item.paymentScreenshot) existing.paymentScreenshot = item.paymentScreenshot;
     if (!existing.paymentLink && item.paymentLink) existing.paymentLink = item.paymentLink;
@@ -194,6 +205,7 @@ export async function syncFromCloud(force = false): Promise<boolean> {
     const timeout = setTimeout(() => controller.abort(), ms);
     try {
       const res = await fetch(url, {
+        cache: "no-store",
         signal: controller.signal,
         headers: { "Cache-Control": "no-cache" },
       });
