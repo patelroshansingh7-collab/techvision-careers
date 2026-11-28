@@ -46,6 +46,32 @@ export default function DashboardPage() {
     }
   }, []);
 
+  const fetchOrdersSilent = async (queryToSearch: string) => {
+    const trimmed = queryToSearch.trim();
+    if (!trimmed) return;
+    try {
+      const res = await fetch(`/api/student/orders?query=${encodeURIComponent(trimmed)}`);
+      const data = await res.json();
+      if (data.success && Array.isArray(data.enrollments)) {
+        setOrders(data.enrollments);
+      }
+    } catch {}
+  };
+
+  // Auto-refresh while any certificate is still Processing or waiting on Email delivery
+  useEffect(() => {
+    if (!hasSearched || !searchQuery.trim() || orders.length === 0) return;
+    const needsPoll = orders.some(
+      (o) => o.certificateStatus === "PROCESSING" || o.certificateStatus === "CERTIFICATE_GENERATED"
+    );
+    if (!needsPoll) return;
+
+    const timer = setInterval(() => {
+      fetchOrdersSilent(searchQuery);
+    }, 12000);
+    return () => clearInterval(timer);
+  }, [hasSearched, searchQuery, orders]);
+
   const performSearch = async (queryToSearch: string) => {
     const trimmed = queryToSearch.trim();
     if (!trimmed) return;
@@ -272,6 +298,45 @@ export default function DashboardPage() {
               {orders.map((order) => {
                 const hasCert = !!order.certificate;
                 const certNo = order.certificate?.certNo;
+                const rawStatus =
+                  order.certificateStatus ||
+                  (hasCert ? (order.emailSentAt ? "EMAIL_SENT" : "CERTIFICATE_GENERATED") : "PROCESSING");
+
+                const statusConfig = (() => {
+                  switch (rawStatus) {
+                    case "EMAIL_SENT":
+                      return {
+                        label: "Email Sent",
+                        subtext: "Certificate PDF delivered to your registered email.",
+                        badgeClass: "bg-emerald-950/90 text-emerald-300 border-emerald-700/80",
+                        dotClass: "bg-emerald-400",
+                      };
+                    case "EMAIL_DELIVERY_FAILED":
+                      return {
+                        label: "Email Delivery Failed",
+                        subtext: `Failed after ${order.emailRetryCount || 3} attempts. Download PDF directly below.`,
+                        badgeClass: "bg-rose-950/90 text-rose-300 border-rose-700/80",
+                        dotClass: "bg-rose-400",
+                      };
+                    case "CERTIFICATE_GENERATED":
+                      return {
+                        label: "Certificate Generated",
+                        subtext:
+                          order.emailRetryCount > 0
+                            ? `Retrying email delivery (attempt ${order.emailRetryCount}/3)...`
+                            : "Certificate ready — emailing PDF attachment shortly...",
+                        badgeClass: "bg-cyan-950/90 text-cyan-300 border-cyan-700/80",
+                        dotClass: "bg-cyan-400 animate-pulse",
+                      };
+                    default:
+                      return {
+                        label: "Processing",
+                        subtext: "Auto-generating certificate & scheduling email (2–5 mins)...",
+                        badgeClass: "bg-amber-950/90 text-amber-300 border-amber-700/80",
+                        dotClass: "bg-amber-400 animate-pulse",
+                      };
+                  }
+                })();
 
                 return (
                   <div
@@ -292,17 +357,12 @@ export default function DashboardPage() {
                       </div>
 
                       <div>
-                        {hasCert ? (
-                          <span className="px-2.5 py-1 bg-emerald-950/90 text-emerald-300 border border-emerald-700/80 text-[10px] font-extrabold rounded-lg flex items-center gap-1">
-                            <CheckCircle2 className="w-3 h-3 text-emerald-400" />
-                            ISSUED
-                          </span>
-                        ) : (
-                          <span className="px-2.5 py-1 bg-amber-950/90 text-amber-300 border border-amber-700/80 text-[10px] font-extrabold rounded-lg flex items-center gap-1">
-                            <Clock className="w-3 h-3 text-amber-400" />
-                            {order.paymentStatus || "PENDING"}
-                          </span>
-                        )}
+                        <span
+                          className={`px-2.5 py-1 border text-[10px] font-extrabold rounded-lg flex items-center gap-1.5 whitespace-nowrap ${statusConfig.badgeClass}`}
+                        >
+                          <span className={`w-1.5 h-1.5 rounded-full ${statusConfig.dotClass}`} />
+                          {statusConfig.label}
+                        </span>
                       </div>
                     </div>
 
@@ -314,7 +374,12 @@ export default function DashboardPage() {
                       <div>
                         <span className="text-slate-500 block text-[10px]">Certificate ID</span>
                         <span className="text-brand-gold-light font-mono font-bold">
-                          {certNo || "Pending Approval"}
+                          {certNo || "Generating..."}
+                        </span>
+                      </div>
+                      <div className="col-span-2 pt-2 mt-1 border-t border-slate-800/70 flex items-center justify-between gap-2">
+                        <span className="text-[10px] text-slate-400">
+                          {statusConfig.subtext}
                         </span>
                       </div>
                     </div>

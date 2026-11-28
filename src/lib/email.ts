@@ -1,6 +1,8 @@
 import nodemailer from "nodemailer";
 import { getEmailConfig } from "./email-config";
 import { memoryStore } from "./store";
+import { generateCertificatePdfBuffer } from "./certificate-pdf";
+import { formatDate } from "./utils";
 
 interface EnrollmentEmailData {
   userName: string;
@@ -715,6 +717,137 @@ export async function sendPaymentProofNotifications(data: PaymentProofEmailData)
   }
 }
 
+async function dispatchEmailWithAttachment({
+  to,
+  subject,
+  html,
+  text,
+  attachment,
+  senderEmail,
+}: {
+  to: string;
+  subject: string;
+  html: string;
+  text: string;
+  attachment: { filename: string; content: Buffer; contentType: string };
+  senderEmail: string;
+}): Promise<{ success: boolean; provider: string; messageId?: string; error?: string }> {
+  const config = getEmailConfig();
+  const resendApiKey = (process.env.RESEND_API_KEY || config.resendApiKey || "").trim();
+  const sendgridApiKey = (process.env.SENDGRID_API_KEY || "").trim();
+  const fromAddress = (process.env.EMAIL_FROM || `TechVision Careers <${senderEmail}>`).trim();
+
+  // 1. Try Resend if API Key configured
+  if (resendApiKey) {
+    try {
+      const resendFrom = process.env.RESEND_FROM_EMAIL || fromAddress;
+      const res = await fetch("https://api.resend.com/emails", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${resendApiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          from: resendFrom,
+          to: [to],
+          subject,
+          html,
+          text,
+          attachments: [
+            {
+              filename: attachment.filename,
+              content: attachment.content.toString("base64"),
+            },
+          ],
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (res.ok && json.id) {
+        console.log(`[Email:Resend] Certificate email sent to ${to}, id: ${json.id}`);
+        return { success: true, provider: "resend", messageId: json.id };
+      }
+      console.warn(`[Email:Resend] Failed (${res.status}):`, json);
+    } catch (err: any) {
+      console.warn("[Email:Resend] Error:", err?.message || err);
+    }
+  }
+
+  // 2. Try SendGrid if API Key configured
+  if (sendgridApiKey) {
+    try {
+      const sgFrom = (process.env.SENDGRID_FROM_EMAIL || senderEmail).trim();
+      const res = await fetch("https://api.sendgrid.com/v3/mail/send", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${sendgridApiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          personalizations: [{ to: [{ email: to }] }],
+          from: { email: sgFrom, name: "TechVision Careers" },
+          subject,
+          content: [
+            { type: "text/plain", value: text },
+            { type: "text/html", value: html },
+          ],
+          attachments: [
+            {
+              content: attachment.content.toString("base64"),
+              filename: attachment.filename,
+              type: attachment.contentType,
+              disposition: "attachment",
+            },
+          ],
+        }),
+      });
+      if (res.ok) {
+        const msgId = res.headers.get("x-message-id") || `sg_${Date.now()}`;
+        console.log(`[Email:SendGrid] Certificate email sent to ${to}, id: ${msgId}`);
+        return { success: true, provider: "sendgrid", messageId: msgId };
+      }
+      const errText = await res.text().catch(() => "");
+      console.warn(`[Email:SendGrid] Failed (${res.status}):`, errText);
+    } catch (err: any) {
+      console.warn("[Email:SendGrid] Error:", err?.message || err);
+    }
+  }
+
+  // 3. Nodemailer SMTP (Gmail / Custom SMTP)
+  const transporter = getTransporter();
+  if (!transporter) {
+    return {
+      success: false,
+      provider: "none",
+      error: "No email provider configured (set GMAIL_USER & GMAIL_APP_PASSWORD, RESEND_API_KEY, or SENDGRID_API_KEY).",
+    };
+  }
+
+  try {
+    const info = await transporter.sendMail({
+      from: `"TechVision Careers" <${senderEmail}>`,
+      to,
+      replyTo: senderEmail,
+      subject,
+      text,
+      html,
+      priority: "high",
+      attachments: [
+        {
+          filename: attachment.filename,
+          content: attachment.content,
+          contentType: attachment.contentType,
+        },
+      ],
+    });
+    console.log(`[Email:SMTP] Certificate email with PDF attachment sent to ${to}: ${info.messageId}`);
+    return { success: true, provider: "smtp", messageId: info.messageId };
+  } catch (err: any) {
+    const msg = err?.message || String(err);
+    console.error("[Email:SMTP] Delivery error:", msg);
+    return { success: false, provider: "smtp", error: msg };
+  }
+}
+
 export async function sendCertificateIssuedNotifications({
   userName,
   userEmail,
@@ -723,6 +856,10 @@ export async function sendCertificateIssuedNotifications({
   certNo,
   startDate,
   endDate,
+  issuedAt,
+  mode = "Online",
+  pdfBuffer,
+  pdfFileName,
   notifyAdmin = false,
 }: {
   userName: string;
@@ -732,16 +869,22 @@ export async function sendCertificateIssuedNotifications({
   certNo: string;
   startDate?: string | Date;
   endDate?: string | Date;
+  issuedAt?: string | Date;
+  mode?: string;
+  pdfBuffer?: Buffer;
+  pdfFileName?: string;
   notifyAdmin?: boolean;
 }) {
   const config = getEmailConfig();
   const rawAdminEmail = config.adminEmail;
-  const adminEmail = (!rawAdminEmail || rawAdminEmail.toLowerCase().includes("techvisioncareers.com"))
-    ? "patelroshansingh7@gmail.com"
-    : rawAdminEmail;
-  const appUrl = process.env.NEXT_PUBLIC_APP_URL || "https://techvision-careers.vercel.app";
+  const adminEmail =
+    !rawAdminEmail || rawAdminEmail.toLowerCase().includes("techvisioncareers.com")
+      ? "patelroshansingh7@gmail.com"
+      : rawAdminEmail;
+  const appUrl = (process.env.NEXT_PUBLIC_APP_URL || "https://techvision-careers.vercel.app").replace(/\/$/, "");
   const certViewLink = `${appUrl}/generate/${orderId}`;
   const verifyLink = `${appUrl}/verify/${certNo}`;
+  const pdfDownloadLink = `${appUrl}/api/certificates/${encodeURIComponent(certNo)}/pdf`;
   const safeSender = (config.senderEmail || "patelroshansingh7@gmail.com").trim();
   const cleanStudentEmail = (userEmail || "").trim().toLowerCase();
 
@@ -751,35 +894,72 @@ export async function sendCertificateIssuedNotifications({
     return {
       success: false,
       recipient: cleanStudentEmail,
+      provider: "none",
       messageId: undefined as string | undefined,
       error: `Invalid or placeholder student email: "${cleanStudentEmail}". Please update with a valid email.`,
     };
   }
 
+  const issueDateVal = issuedAt || new Date().toISOString();
+  const startDateStr = startDate ? formatDate(startDate) : formatDate(new Date());
+  const endDateStr = endDate ? formatDate(endDate) : formatDate(new Date());
+  const issueDateStr = formatDate(issueDateVal);
+
+  // Ensure personalized PDF certificate buffer is ready for email attachment
+  let attachmentBuffer = pdfBuffer;
+  let attachmentName = pdfFileName;
+  let fullVerifyUrl = verifyLink;
+
+  if (!attachmentBuffer) {
+    const generated = await generateCertificatePdfBuffer({
+      certNo,
+      internName: userName,
+      courseTitle,
+      startDate: startDate || new Date().toISOString(),
+      endDate: endDate || new Date().toISOString(),
+      issuedAt: issueDateVal,
+      mode,
+    });
+    attachmentBuffer = generated.buffer;
+    attachmentName = generated.fileName;
+    fullVerifyUrl = generated.verifyUrl;
+  }
+
+  const safeAttachmentName =
+    attachmentName || `Certificate_${userName.replace(/[^a-zA-Z0-9]+/g, "_")}_${certNo}.pdf`;
+
+  const emailSubject = "Congratulations! Your TechVision Careers Internship Certificate is Ready.";
+
   const textContent = `Dear ${userName},
 
-Congratulations!
+Congratulations! Your TechVision Careers Internship Certificate is ready and attached to this email as a PDF document.
 
-Your official Certificate of Internship Completion for ${courseTitle} at TechVision Careers has been successfully verified, generated, and registered in our public credential registry.
+During the internship period, you demonstrated dedication, professionalism, willingness to learn, and active participation in assigned tasks and projects. We are proud to recognize your successful completion.
 
-Candidate Name: ${userName}
+--- Internship & Certificate Details ---
+Student Name: ${userName}
 Certificate ID: ${certNo}
 Internship Course: ${courseTitle}
-Organization: TechVision Careers
+Start Date: ${startDateStr}
+End Date: ${endDateStr}
+Issue Date: ${issueDateStr}
+Mode: ${mode}
 Status: VERIFIED & ACTIVE (AICTE & ICAC Approved)
 
-View & Download Official Certificate (PDF):
+Download Official PDF Online:
+${pdfDownloadLink}
+
+Online Certificate Verification Link:
+${fullVerifyUrl}
+
+View Interactive Certificate Portal:
 ${certViewLink}
 
-Public Verification Page:
-${verifyLink}
-
-During the internship period, you demonstrated dedication, professionalism, and willingness to learn. We appreciate your efforts and contribution and wish you continued success in your academic and professional career.
-
-Best regards,
-TechVision Careers Administration
-Official Portal: https://techvision-careers.vercel.app
-Contact: ${safeSender}
+Warm regards,
+Rahul Sharma (Program Director) & Anjali Mehta (Head of Operations)
+TechVision Careers
+Website: ${appUrl}
+Support: ${safeSender}
 `;
 
   const studentHtml = `
@@ -788,13 +968,16 @@ Contact: ${safeSender}
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Internship Completion Certificate - TechVision Careers</title>
+  <title>${emailSubject}</title>
 </head>
 <body style="margin: 0; padding: 20px; background-color: #F1F5F9; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #1E293B;">
-  <div style="max-width: 600px; margin: 0 auto; background-color: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 16px; overflow: hidden; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08);">
+  <div style="max-width: 620px; margin: 0 auto; background-color: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 16px; overflow: hidden; box-shadow: 0 6px 24px rgba(0, 0, 0, 0.08);">
     
     <!-- Header Banner -->
     <div style="background: linear-gradient(135deg, #0B132B, #1C2541); padding: 32px 24px; text-align: center; border-bottom: 3px solid #C9A14A;">
+      <div style="display: inline-block; background: #0E1B47; border: 1px solid #C9A14A; border-radius: 10px; padding: 6px 14px; margin-bottom: 10px;">
+        <span style="color: #FFFFFF; font-weight: 900; font-size: 16px;">T</span><span style="color: #C9A14A; font-weight: 900; font-size: 16px;">V</span>
+      </div>
       <h1 style="color: #C9A14A; margin: 0; font-size: 24px; font-weight: 900; letter-spacing: 2px;">TECHVISION CAREERS</h1>
       <p style="color: #94A3B8; font-size: 11px; margin: 6px 0 0; letter-spacing: 1.5px; text-transform: uppercase;">EMPOWERING CAREERS THROUGH TECHNOLOGY & SKILLS</p>
     </div>
@@ -805,7 +988,7 @@ Contact: ${safeSender}
       <!-- Verified Badge -->
       <div style="text-align: center; margin-bottom: 20px;">
         <span style="display: inline-block; background-color: #ECFDF5; color: #059669; border: 1px solid #10B981; font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: 1px; padding: 6px 16px; border-radius: 9999px;">
-          ✓ VERIFIED & ISSUED • AICTE & ICAC APPROVED
+          ✓ VERIFIED &amp; ISSUED • PDF CERTIFICATE ATTACHED
         </span>
       </div>
 
@@ -813,15 +996,15 @@ Contact: ${safeSender}
         Congratulations, ${userName}!
       </h2>
 
-      <p style="color: #475569; font-size: 14px; line-height: 1.6; text-align: center; margin: 0 0 24px;">
-        Your official <strong>Certificate of Internship Completion</strong> for <strong style="color: #0F172A;">${courseTitle}</strong> has been successfully verified, generated, and registered in our public credential registry.
+      <p style="color: #475569; font-size: 14px; line-height: 1.65; text-align: center; margin: 0 0 24px;">
+        We are delighted to present your official <strong>Certificate of Internship Completion</strong> for <strong style="color: #0F172A;">${courseTitle}</strong>. Your personalized PDF certificate (with scannable QR verification code) is attached directly to this email!
       </p>
 
-      <!-- Details Card -->
+      <!-- Course & Certificate Details Card -->
       <div style="background-color: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 12px; padding: 20px; margin-bottom: 24px;">
         <table style="width: 100%; font-size: 13px; color: #334155; border-collapse: collapse;">
           <tr>
-            <td style="padding: 8px 0; color: #64748B; border-bottom: 1px solid #EDF2F7;">Candidate Name:</td>
+            <td style="padding: 8px 0; color: #64748B; border-bottom: 1px solid #EDF2F7;">Student Full Name:</td>
             <td style="padding: 8px 0; text-align: right; font-weight: bold; color: #0F172A; border-bottom: 1px solid #EDF2F7;">${userName}</td>
           </tr>
           <tr>
@@ -833,44 +1016,62 @@ Contact: ${safeSender}
             <td style="padding: 8px 0; text-align: right; font-weight: bold; color: #0F172A; border-bottom: 1px solid #EDF2F7;">${courseTitle}</td>
           </tr>
           <tr>
-            <td style="padding: 8px 0; color: #64748B; border-bottom: 1px solid #EDF2F7;">Organization:</td>
-            <td style="padding: 8px 0; text-align: right; font-weight: bold; color: #334155; border-bottom: 1px solid #EDF2F7;">TechVision Careers</td>
+            <td style="padding: 8px 0; color: #64748B; border-bottom: 1px solid #EDF2F7;">Duration:</td>
+            <td style="padding: 8px 0; text-align: right; font-weight: 600; color: #334155; border-bottom: 1px solid #EDF2F7;">${startDateStr} — ${endDateStr}</td>
+          </tr>
+          <tr>
+            <td style="padding: 8px 0; color: #64748B; border-bottom: 1px solid #EDF2F7;">Issue Date:</td>
+            <td style="padding: 8px 0; text-align: right; font-weight: 600; color: #334155; border-bottom: 1px solid #EDF2F7;">${issueDateStr}</td>
+          </tr>
+          <tr>
+            <td style="padding: 8px 0; color: #64748B; border-bottom: 1px solid #EDF2F7;">Mode:</td>
+            <td style="padding: 8px 0; text-align: right; font-weight: 600; color: #334155; border-bottom: 1px solid #EDF2F7;">${mode}</td>
           </tr>
           <tr>
             <td style="padding: 8px 0; color: #64748B;">Verification Status:</td>
-            <td style="padding: 8px 0; text-align: right; font-weight: bold; color: #059669;">VERIFIED & ACTIVE ✓</td>
+            <td style="padding: 8px 0; text-align: right; font-weight: bold; color: #059669;">VERIFIED &amp; ACTIVE ✓</td>
           </tr>
         </table>
       </div>
 
-      <!-- Narrative Quote -->
-      <p style="color: #64748B; font-size: 12px; line-height: 1.6; text-align: center; margin: 0 0 28px; font-style: italic;">
-        "During the internship period, the student demonstrated dedication, professionalism, willingness to learn, and active participation in assigned tasks and projects."
-      </p>
+      <!-- Attachment Callout -->
+      <div style="background-color: #FFFBEB; border: 1px solid #FDE68A; border-radius: 10px; padding: 12px 16px; margin-bottom: 24px; font-size: 12px; color: #92400E; text-align: center;">
+        📎 <strong>Attached File:</strong> <code style="font-family: monospace;">${safeAttachmentName}</code>
+      </div>
 
       <!-- Primary Action Button -->
-      <div style="text-align: center; margin-bottom: 16px;">
-        <a href="${certViewLink}" style="display: block; width: 100%; box-sizing: border-box; background: linear-gradient(135deg, #C9A14A, #D4AF37); color: #0B132B; font-weight: 800; font-size: 15px; padding: 16px 24px; border-radius: 12px; text-decoration: none; text-align: center; box-shadow: 0 4px 14px rgba(201, 161, 74, 0.4);">
-          View & Download Official Certificate (PDF) →
+      <div style="text-align: center; margin-bottom: 14px;">
+        <a href="${verifyLink}" style="display: block; width: 100%; box-sizing: border-box; background: linear-gradient(135deg, #C9A14A, #D4AF37); color: #0B132B; font-weight: 800; font-size: 15px; padding: 15px 24px; border-radius: 12px; text-decoration: none; text-align: center; box-shadow: 0 4px 14px rgba(201, 161, 74, 0.4);">
+          Verify Official Certificate Online →
         </a>
       </div>
 
-      <!-- Verification Link -->
       <div style="text-align: center; margin-bottom: 24px;">
-        <a href="${verifyLink}" style="color: #2563EB; font-size: 12px; text-decoration: underline;">
-          Public Verification Registry: ${verifyLink}
+        <a href="${certViewLink}" style="color: #2563EB; font-size: 12px; font-weight: 600; text-decoration: underline;">
+          Open Student Certificate Portal
+        </a>
+        &nbsp;•&nbsp;
+        <a href="${pdfDownloadLink}" style="color: #2563EB; font-size: 12px; font-weight: 600; text-decoration: underline;">
+          Download PDF Copy
         </a>
       </div>
 
       <hr style="border: 0; border-top: 1px solid #E2E8F0; margin: 24px 0;" />
 
+      <!-- Signature & Branding -->
+      <div style="text-align: left; font-size: 12px; color: #475569; line-height: 1.6; margin-bottom: 16px;">
+        <p style="margin: 0 0 6px;">Best regards,</p>
+        <p style="margin: 0; font-weight: 800; color: #0E1B47;">TechVision Careers Certification Authority</p>
+        <p style="margin: 0; color: #64748B;">Rahul Sharma (Program Director) &amp; Anjali Mehta (Head of Operations)</p>
+      </div>
+
       <!-- Footer -->
-      <div style="text-align: center;">
+      <div style="text-align: center; border-top: 1px solid #F1F5F9; padding-top: 16px;">
         <p style="color: #94A3B8; font-size: 11px; margin: 0 0 4px;">
-          TechVision Careers • ISO 9001:2015 & AICTE / ICAC Approved
+          TechVision Careers • ISO 9001:2015 &amp; AICTE / ICAC Approved
         </p>
         <p style="color: #94A3B8; font-size: 11px; margin: 0;">
-          Official Website: <a href="https://techvision-careers.vercel.app" style="color: #64748B;">www.techvisioncareers.com</a>
+          Official Portal: <a href="${appUrl}" style="color: #64748B;">www.techvisioncareers.com</a>
         </p>
       </div>
     </div>
@@ -879,52 +1080,47 @@ Contact: ${safeSender}
 </html>
 `;
 
-  let emailSent = false;
-  let sentMessageId: string | undefined;
-  let emailError: string | undefined;
+  const result = await dispatchEmailWithAttachment({
+    to: cleanStudentEmail,
+    subject: emailSubject,
+    html: studentHtml,
+    text: textContent,
+    attachment: {
+      filename: safeAttachmentName,
+      content: attachmentBuffer,
+      contentType: "application/pdf",
+    },
+    senderEmail: safeSender,
+  });
 
-  // 1. Send via primary SMTP (Gmail)
-  const transporter = getTransporter();
-  if (transporter && cleanStudentEmail) {
-    try {
-      const info = await transporter.sendMail({
-        from: `"TechVision Careers" <${safeSender}>`,
-        to: cleanStudentEmail,
-        replyTo: safeSender,
-        subject: `TechVision Careers: Internship Completion Certificate - ${userName} (#${certNo})`,
-        text: textContent,
-        html: studentHtml,
-        priority: "high",
-      });
-      console.log(`[Email] Certificate issued email sent to ${cleanStudentEmail}: ${info.messageId}`);
-      emailSent = true;
-      sentMessageId = info.messageId;
-    } catch (err: any) {
-      emailError = err?.message || String(err);
-      console.error("[Email Error] Failed to send certificate email to student:", err);
+  // Optional Admin Notification Alert (Only if explicitly requested and admin is not the student)
+  if (notifyAdmin && adminEmail && adminEmail.toLowerCase() !== cleanStudentEmail) {
+    const transporter = getTransporter();
+    if (transporter) {
+      try {
+        await transporter.sendMail({
+          from: `"TechVision Portal" <${safeSender}>`,
+          to: adminEmail,
+          replyTo: safeSender,
+          subject: `✅ Certificate Issued: ${userName} (#${certNo})`,
+          html: `
+            <div style="font-family: Arial, sans-serif; background: #0E1B47; color: #FFFFFF; padding: 24px; border-radius: 12px; max-width: 500px; margin: 0 auto; border: 1px solid #10B981;">
+              <h3 style="color: #10B981; margin-top: 0;">✅ Certificate Generated & Emailed</h3>
+              <p>Certificate <strong>#${certNo}</strong> has been generated and emailed to <strong>${userName}</strong> (${cleanStudentEmail}).</p>
+              <p>Order: <code>#${orderId}</code></p>
+              <p><a href="${certViewLink}" style="color: #FDE047;">View Issued Certificate</a></p>
+            </div>
+          `,
+        });
+      } catch (err) {}
     }
   }
 
-  // 3. Admin Notification Alert (Only if explicitly requested and admin is not the student)
-  if (notifyAdmin && transporter && adminEmail && adminEmail.toLowerCase() !== cleanStudentEmail) {
-    try {
-      await transporter.sendMail({
-        from: `"TechVision Portal" <${safeSender}>`,
-        to: adminEmail,
-        replyTo: safeSender,
-        subject: `✅ Certificate Issued: ${userName} (#${certNo})`,
-        html: `
-          <div style="font-family: Arial, sans-serif; background: #0E1B47; color: #FFFFFF; padding: 24px; border-radius: 12px; max-width: 500px; margin: 0 auto; border: 1px solid #10B981;">
-            <h3 style="color: #10B981; margin-top: 0;">✅ Certificate Generated Successfully</h3>
-            <p>Certificate <strong>#${certNo}</strong> has been generated and unlocked for student <strong>${userName}</strong>.</p>
-            <p>Order: <code>#${orderId}</code></p>
-            <p>Student Email: ${cleanStudentEmail}</p>
-            <p><a href="${certViewLink}" style="color: #FDE047;">View Issued Certificate</a></p>
-          </div>
-        `,
-      });
-    } catch (err) {}
-  }
-
-  return { success: emailSent, recipient: cleanStudentEmail, messageId: sentMessageId, error: emailError };
+  return {
+    success: result.success,
+    recipient: cleanStudentEmail,
+    provider: result.provider,
+    messageId: result.messageId,
+    error: result.error,
+  };
 }

@@ -6,6 +6,19 @@ import { generateCertNo, generateOrderId } from "./cert-id";
 import { getEmailConfig, saveEmailConfig } from "./email-config";
 import { OFFICIAL_ISSUED_ENROLLMENTS } from "./ledger-data";
 
+export type CertificateDeliveryStatus =
+  | "PROCESSING"
+  | "CERTIFICATE_GENERATED"
+  | "EMAIL_SENT"
+  | "EMAIL_DELIVERY_FAILED";
+
+export type EmailDeliveryState =
+  | "PENDING"
+  | "QUEUED"
+  | "SENDING"
+  | "SENT"
+  | "FAILED";
+
 export interface StoredEnrollment {
   id: string;
   orderId: string;
@@ -25,6 +38,15 @@ export interface StoredEnrollment {
   paymentScreenshot?: string | null;
   lor: boolean;
   paymentStatus: "PENDING" | "SUBMITTED" | "PAID" | "REJECTED";
+  certificateStatus?: CertificateDeliveryStatus;
+  emailDeliveryStatus?: EmailDeliveryState;
+  emailRetryCount?: number;
+  maxEmailRetries?: number;
+  lastEmailError?: string | null;
+  emailMessageId?: string | null;
+  scheduledDeliveryAt?: string | null;
+  certificateGeneratedAt?: string | null;
+  emailSentAt?: string | null;
   course: {
     id: string;
     slug: string;
@@ -109,6 +131,13 @@ export const ALL_CLOUD_BINS = [PRIMARY_CLOUD_BIN, BACKUP_CLOUD_BIN, TERTIARY_CLO
 let lastCloudSyncTime = 0;
 const CLOUD_SYNC_MIN_INTERVAL_MS = 2000;
 
+const CERT_STATUS_RANK: Record<string, number> = {
+  PROCESSING: 1,
+  CERTIFICATE_GENERATED: 2,
+  EMAIL_DELIVERY_FAILED: 3,
+  EMAIL_SENT: 4,
+};
+
 function mergeEnrollmentIntoMemory(item: StoredEnrollment) {
   if (!item || !item.orderId) return;
   const existing = globalStore.tv_enrollments.get(item.orderId);
@@ -119,7 +148,7 @@ function mergeEnrollmentIntoMemory(item: StoredEnrollment) {
     const isExistingPaid = existing.paymentStatus === "PAID" || !!existing.certificate;
     const isIncomingPaid = item.paymentStatus === "PAID" || !!item.certificate;
     if (!isExistingPaid && isIncomingPaid) {
-      globalStore.tv_enrollments.set(item.orderId, item);
+      globalStore.tv_enrollments.set(item.orderId, { ...existing, ...item });
     } else if (!existing.certificate && item.certificate) {
       existing.certificate = item.certificate;
     }
@@ -127,6 +156,25 @@ function mergeEnrollmentIntoMemory(item: StoredEnrollment) {
     if (!existing.utrNumber && item.utrNumber) existing.utrNumber = item.utrNumber;
     if (!existing.paymentScreenshot && item.paymentScreenshot) existing.paymentScreenshot = item.paymentScreenshot;
     if (!existing.paymentLink && item.paymentLink) existing.paymentLink = item.paymentLink;
+
+    // Merge certificate delivery lifecycle without regressing progress
+    const curRank = CERT_STATUS_RANK[existing.certificateStatus || ""] || 0;
+    const inRank = CERT_STATUS_RANK[item.certificateStatus || ""] || 0;
+    if (inRank > curRank && item.certificateStatus) {
+      existing.certificateStatus = item.certificateStatus;
+    }
+    if (item.emailDeliveryStatus === "SENT" || (!existing.emailDeliveryStatus && item.emailDeliveryStatus)) {
+      existing.emailDeliveryStatus = item.emailDeliveryStatus;
+    }
+    if (typeof item.emailRetryCount === "number" && item.emailRetryCount > (existing.emailRetryCount || 0)) {
+      existing.emailRetryCount = item.emailRetryCount;
+    }
+    if (!existing.scheduledDeliveryAt && item.scheduledDeliveryAt) existing.scheduledDeliveryAt = item.scheduledDeliveryAt;
+    if (!existing.certificateGeneratedAt && item.certificateGeneratedAt) existing.certificateGeneratedAt = item.certificateGeneratedAt;
+    if (!existing.emailSentAt && item.emailSentAt) existing.emailSentAt = item.emailSentAt;
+    if (!existing.emailMessageId && item.emailMessageId) existing.emailMessageId = item.emailMessageId;
+    if (item.lastEmailError && existing.certificateStatus !== "EMAIL_SENT") existing.lastEmailError = item.lastEmailError;
+    if (existing.certificateStatus === "EMAIL_SENT") existing.lastEmailError = null;
   }
 }
 
@@ -217,10 +265,17 @@ export async function syncFromCloud(force = false): Promise<boolean> {
   return false;
 }
 
+const failedOffloadOrders = new Set<string>();
+
 export async function offloadScreenshotToCloud(orderId: string, screenshotBase64: string): Promise<string> {
   if (!screenshotBase64 || screenshotBase64.length < 500 || screenshotBase64.startsWith("http")) {
     return screenshotBase64;
   }
+  if (failedOffloadOrders.has(orderId)) {
+    return screenshotBase64;
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 3500);
   try {
     const res = await fetch("https://extendsclass.com/api/json-storage/bin", {
       method: "POST",
@@ -230,15 +285,25 @@ export async function offloadScreenshotToCloud(orderId: string, screenshotBase64
         screenshot: screenshotBase64,
         createdAt: new Date().toISOString(),
       }),
+      signal: controller.signal,
     });
+    clearTimeout(timeout);
     if (res.ok) {
-      const data = await res.json();
-      if (data && data.uri) {
-        return data.uri;
+      const text = await res.text();
+      try {
+        const data = JSON.parse(text);
+        if (data && data.uri) {
+          return data.uri;
+        }
+      } catch {
+        failedOffloadOrders.add(orderId);
       }
+    } else {
+      failedOffloadOrders.add(orderId);
     }
   } catch (e) {
-    console.error("Screenshot cloud offload error:", e);
+    clearTimeout(timeout);
+    failedOffloadOrders.add(orderId);
   }
   return screenshotBase64;
 }
@@ -409,6 +474,7 @@ export const memoryStore = {
     startDate: string;
     mode?: string;
     orderId?: string;
+    scheduledDeliveryAt?: string | null;
   }): StoredEnrollment => {
     const courseStatic =
       ENGINEERING_COURSES.find((c) => c.slug === data.courseSlug) ||
@@ -418,6 +484,13 @@ export const memoryStore = {
     const start = new Date(data.startDate);
     const end = new Date(start);
     end.setDate(end.getDate() + (courseStatic.durationDays || 30));
+
+    const delaySeconds = Math.max(
+      1,
+      parseInt(process.env.AUTO_CERT_DELAY_SECONDS || "120", 10) || 120
+    );
+    const scheduledAt =
+      data.scheduledDeliveryAt || new Date(Date.now() + delaySeconds * 1000).toISOString();
 
     const enrollment: StoredEnrollment = {
       id: `enr_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
@@ -433,6 +506,15 @@ export const memoryStore = {
       mode: data.mode || "Online",
       amountINR: courseStatic.priceINR || 149,
       paymentStatus: "PENDING",
+      certificateStatus: "PROCESSING",
+      emailDeliveryStatus: "QUEUED",
+      emailRetryCount: 0,
+      maxEmailRetries: 3,
+      lastEmailError: null,
+      emailMessageId: null,
+      scheduledDeliveryAt: scheduledAt,
+      certificateGeneratedAt: null,
+      emailSentAt: null,
       lor: true,
       course: {
         id: `course_${courseStatic.slug}`,
@@ -669,23 +751,118 @@ export const memoryStore = {
 
     enr.paymentStatus = "PAID";
     if (!enr.certificate) {
-      const certNo = generateCertNo();
+      let certNo = generateCertNo();
+      let attempts = 0;
+      while (memoryStore.getEnrollmentByCertNo(certNo) && attempts < 15) {
+        certNo = generateCertNo();
+        attempts++;
+      }
+      const nowIso = new Date().toISOString();
       enr.certificate = {
         id: `cert_${Date.now()}`,
         certNo,
         enrollmentId: enr.id,
         pdfUrl: `/api/certificates/${certNo}/pdf`,
         qrPayload: `https://techvision-careers.vercel.app/verify/${certNo}`,
-        issuedAt: new Date().toISOString(),
+        issuedAt: nowIso,
         revoked: false,
       };
+      enr.certificateGeneratedAt = enr.certificateGeneratedAt || nowIso;
     }
 
-    globalStore.tv_enrollments.set(orderId, enr);
+    if (!enr.certificateStatus || enr.certificateStatus === "PROCESSING") {
+      enr.certificateStatus = "CERTIFICATE_GENERATED";
+    }
+
+    globalStore.tv_enrollments.set(enr.orderId, enr);
     saveToDisk(globalStore.tv_enrollments);
     patchEnrollmentToCloud(enr).catch(() => {});
     syncToCloud().catch(() => {});
     return enr;
+  },
+
+  issueCertificateOnly: (orderId: string, providedCertNo?: string): StoredEnrollment | undefined => {
+    let enr = memoryStore.getEnrollmentByOrderId(orderId);
+    if (!enr) {
+      for (const val of globalStore.tv_enrollments.values()) {
+        if (val.orderId && val.orderId.toLowerCase() === (orderId || "").toLowerCase()) {
+          enr = val;
+          break;
+        }
+      }
+    }
+    if (!enr) return undefined;
+
+    // Duplicate prevention: do not regenerate if certificate already exists
+    if (!enr.certificate) {
+      let certNo = providedCertNo || generateCertNo();
+      let attempts = 0;
+      while (!providedCertNo && memoryStore.getEnrollmentByCertNo(certNo) && attempts < 15) {
+        certNo = generateCertNo();
+        attempts++;
+      }
+      const nowIso = new Date().toISOString();
+      enr.certificate = {
+        id: `cert_${Date.now()}`,
+        certNo,
+        enrollmentId: enr.id,
+        pdfUrl: `/api/certificates/${certNo}/pdf`,
+        qrPayload: `https://techvision-careers.vercel.app/verify/${certNo}`,
+        issuedAt: nowIso,
+        revoked: false,
+      };
+      enr.certificateGeneratedAt = enr.certificateGeneratedAt || nowIso;
+    }
+
+    if (!enr.certificateStatus || enr.certificateStatus === "PROCESSING") {
+      enr.certificateStatus = "CERTIFICATE_GENERATED";
+    }
+
+    globalStore.tv_enrollments.set(enr.orderId, enr);
+    saveToDisk(globalStore.tv_enrollments);
+    return enr;
+  },
+
+  updateDeliveryStatus: (
+    orderId: string,
+    patch: Partial<
+      Pick<
+        StoredEnrollment,
+        | "certificateStatus"
+        | "emailDeliveryStatus"
+        | "emailRetryCount"
+        | "maxEmailRetries"
+        | "lastEmailError"
+        | "emailMessageId"
+        | "scheduledDeliveryAt"
+        | "certificateGeneratedAt"
+        | "emailSentAt"
+      >
+    >
+  ): StoredEnrollment | undefined => {
+    let enr = memoryStore.getEnrollmentByOrderId(orderId);
+    if (!enr) return undefined;
+    Object.assign(enr, patch);
+    globalStore.tv_enrollments.set(enr.orderId, enr);
+    saveToDisk(globalStore.tv_enrollments);
+    return enr;
+  },
+
+  findRecentRegistration: (email: string, courseSlug: string, windowMs = 5 * 60 * 1000): StoredEnrollment | undefined => {
+    const cleanEmail = email.toLowerCase().trim();
+    const now = Date.now();
+    for (const enr of globalStore.tv_enrollments.values()) {
+      if (
+        enr.userEmail?.toLowerCase().trim() === cleanEmail &&
+        enr.course?.slug === courseSlug
+      ) {
+        const createdMs = new Date(enr.createdAt || 0).getTime();
+        if (now - createdMs <= windowMs) {
+          return enr;
+        }
+      }
+    }
+    return undefined;
   },
 
   rejectPayment: (orderId: string): StoredEnrollment | undefined => {

@@ -4,9 +4,14 @@ import { generateOrderId } from "@/lib/cert-id";
 import { ENGINEERING_COURSES } from "@/lib/courses-data";
 import { memoryStore } from "@/lib/store";
 import { sendEnrollmentNotifications } from "@/lib/email";
+import {
+  enqueueCertificateJob,
+  getDeliveryDelaySeconds,
+  scheduleBackgroundDelivery,
+} from "@/lib/cert-queue";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 30;
+export const maxDuration = 60;
 
 export async function POST(req: NextRequest) {
   try {
@@ -32,6 +37,24 @@ export async function POST(req: NextRequest) {
 
     const cleanEmail = email.toLowerCase().trim();
     const cleanName = userName.trim();
+
+    // Prevent accidental duplicate registrations & duplicate emails on rapid double-submit (60s window)
+    const duplicateRecent = memoryStore.findRecentRegistration(cleanEmail, courseSlug, 60_000);
+    if (duplicateRecent && duplicateRecent.userName.toLowerCase() === cleanName.toLowerCase()) {
+      return NextResponse.json({
+        success: true,
+        orderId: duplicateRecent.orderId,
+        amountINR: duplicateRecent.amountINR,
+        enrollmentId: duplicateRecent.id,
+        certificateStatus: duplicateRecent.certificateStatus || "PROCESSING",
+        scheduledDeliveryAt: duplicateRecent.scheduledDeliveryAt,
+        deduplicated: true,
+      });
+    }
+
+    const delaySeconds = getDeliveryDelaySeconds();
+    const scheduledAt = new Date(Date.now() + delaySeconds * 1000);
+    const scheduledAtIso = scheduledAt.toISOString();
 
     // 1. Try Prisma DB first
     try {
@@ -91,8 +114,18 @@ export async function POST(req: NextRequest) {
             mode,
             amountINR: course.priceINR || 149,
             paymentStatus: "PENDING",
+            certificateStatus: "PROCESSING",
+            emailDeliveryStatus: "QUEUED",
+            scheduledDeliveryAt: scheduledAt,
             lor: true,
           },
+        });
+
+        await enqueueCertificateJob({
+          orderId: enrollment.orderId,
+          enrollmentId: enrollment.id,
+          studentEmail: cleanEmail,
+          scheduledAt,
         });
 
         // Sync to memory store with exact orderId
@@ -104,6 +137,7 @@ export async function POST(req: NextRequest) {
           startDate,
           mode,
           orderId: enrollment.orderId,
+          scheduledDeliveryAt: scheduledAtIso,
         });
 
         // Trigger Instant Email & Mobile Notifications (To Student & Admin)
@@ -125,14 +159,35 @@ export async function POST(req: NextRequest) {
         try {
           const memRecord = memoryStore.getEnrollmentByOrderId(enrollment.orderId);
           if (memRecord) await memoryStore.patchEnrollmentToCloud(memRecord);
-          await memoryStore.syncToCloud();
+          memoryStore.syncToCloud().catch(() => {});
         } catch (e) {}
+
+        // Update exact scheduledAt from completion time so full delay runs after registration
+        const exactScheduledAt = new Date(Date.now() + delaySeconds * 1000);
+        memoryStore.updateDeliveryStatus(enrollment.orderId, {
+          scheduledDeliveryAt: exactScheduledAt.toISOString(),
+        });
+        await enqueueCertificateJob({
+          orderId: enrollment.orderId,
+          enrollmentId: enrollment.id,
+          studentEmail: cleanEmail,
+          scheduledAt: exactScheduledAt,
+        });
+
+        // Trigger background automated certificate generation & PDF email delivery (within 2-5 mins)
+        await scheduleBackgroundDelivery(
+          enrollment.orderId,
+          delaySeconds * 1000,
+          req.nextUrl.origin
+        ).catch((e) => console.error("Background schedule error:", e));
 
         return NextResponse.json({
           success: true,
           orderId: enrollment.orderId,
           amountINR: enrollment.amountINR,
           enrollmentId: enrollment.id,
+          certificateStatus: "PROCESSING",
+          scheduledDeliveryAt: exactScheduledAt.toISOString(),
         });
       }
     } catch (dbErr) {
@@ -147,12 +202,13 @@ export async function POST(req: NextRequest) {
       college,
       startDate,
       mode,
+      scheduledDeliveryAt: scheduledAtIso,
     });
 
     // Sync to cloud storage immediately
     try {
       await memoryStore.patchEnrollmentToCloud(memEnrollment);
-      await memoryStore.syncToCloud();
+      memoryStore.syncToCloud().catch(() => {});
     } catch (e) {}
 
     // Trigger Instant Email & Mobile Notifications (To Student & Admin)
@@ -170,11 +226,25 @@ export async function POST(req: NextRequest) {
       console.error("Async email error:", e);
     }
 
+    const fallbackScheduledIso = new Date(Date.now() + delaySeconds * 1000).toISOString();
+    memoryStore.updateDeliveryStatus(memEnrollment.orderId, {
+      scheduledDeliveryAt: fallbackScheduledIso,
+    });
+
+    // Schedule automated certificate generation & PDF email delivery
+    await scheduleBackgroundDelivery(
+      memEnrollment.orderId,
+      delaySeconds * 1000,
+      req.nextUrl.origin
+    ).catch((e) => console.error("Background schedule error:", e));
+
     return NextResponse.json({
       success: true,
       orderId: memEnrollment.orderId,
       amountINR: memEnrollment.amountINR,
       enrollmentId: memEnrollment.id,
+      certificateStatus: "PROCESSING",
+      scheduledDeliveryAt: scheduledAtIso,
     });
   } catch (error: any) {
     console.error("Enrollment error:", error);

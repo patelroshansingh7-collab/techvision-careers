@@ -100,6 +100,10 @@ export async function GET(req: NextRequest) {
         course: order.course,
         user: { email: order.userEmail },
         certificate: order.certificate,
+        certificateStatus: order.certificateStatus || (order.certificate ? (order.emailSentAt ? "EMAIL_SENT" : "CERTIFICATE_GENERATED") : "PROCESSING"),
+        emailDeliveryStatus: order.emailDeliveryStatus || (order.emailSentAt ? "SENT" : "PENDING"),
+        emailRetryCount: order.emailRetryCount || 0,
+        emailSentAt: order.emailSentAt || null,
         createdAt: order.createdAt,
       });
     }
@@ -211,6 +215,8 @@ export async function POST(req: NextRequest) {
     if (action === "DELETE_ORDER" && orderId) {
       memoryStore.deleteOrder(orderId);
       try {
+        await prisma.certificateJob.deleteMany({ where: { orderId } });
+        await prisma.certificate.deleteMany({ where: { enrollment: { orderId } } });
         await prisma.enrollment.delete({ where: { orderId } });
       } catch (e) {}
       await memoryStore.syncToCloud().catch(() => {});
@@ -299,15 +305,17 @@ export async function POST(req: NextRequest) {
       }
       await memoryStore.syncToCloud().catch(() => {});
 
-      // 7. Send certificate ready email notification directly to student (no admin spam)
+      // 7. Send certificate ready email with PDF attachment if not already delivered
       let emailResult: { success: boolean; recipient?: string; messageId?: string; error?: string } = {
-        success: false,
-        recipient: undefined,
-        messageId: undefined,
+        success: Boolean(memEnr?.emailSentAt || memEnr?.emailDeliveryStatus === "SENT"),
+        recipient: memEnr?.userEmail,
+        messageId: memEnr?.emailMessageId || undefined,
         error: undefined,
       };
       const studentEmail = memEnr?.userEmail || incomingOrder?.user?.email || incomingOrder?.userEmail;
-      if (memEnr && studentEmail && certNo) {
+      const alreadyEmailed = Boolean(memEnr?.emailSentAt || memEnr?.emailDeliveryStatus === "SENT");
+
+      if (memEnr && studentEmail && certNo && !alreadyEmailed) {
         try {
           emailResult = await sendCertificateIssuedNotifications({
             userName: memEnr.userName,
@@ -317,8 +325,42 @@ export async function POST(req: NextRequest) {
             certNo,
             startDate: memEnr.startDate,
             endDate: memEnr.endDate,
+            issuedAt: memEnr.certificate?.issuedAt,
+            mode: memEnr.mode,
             notifyAdmin: false,
           });
+          if (emailResult.success) {
+            const now = new Date();
+            memoryStore.updateDeliveryStatus(memEnr.orderId, {
+              certificateStatus: "EMAIL_SENT",
+              emailDeliveryStatus: "SENT",
+              emailSentAt: now.toISOString(),
+              emailMessageId: emailResult.messageId || null,
+              lastEmailError: null,
+            });
+            await memoryStore.patchEnrollmentToCloud(memEnr).catch(() => {});
+            await memoryStore.syncToCloud().catch(() => {});
+            try {
+              await prisma.enrollment.update({
+                where: { orderId: memEnr.orderId },
+                data: {
+                  certificateStatus: "EMAIL_SENT",
+                  emailDeliveryStatus: "SENT",
+                  emailSentAt: now,
+                  emailMessageId: emailResult.messageId || null,
+                },
+              });
+              await prisma.certificateJob.updateMany({
+                where: { orderId: memEnr.orderId },
+                data: {
+                  status: "EMAIL_SENT",
+                  certNo,
+                  emailSentAt: now,
+                  emailMessageId: emailResult.messageId || null,
+                },
+              });
+            } catch (e) {}
+          }
         } catch (e: any) {
           console.error("Certificate issued email error:", e);
         }

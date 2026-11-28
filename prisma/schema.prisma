@@ -34,27 +34,37 @@ model Course {
 }
 
 model Enrollment {
-  id                String       @id @default(cuid())
-  orderId           String       @unique
-  userId            String
-  courseId          String
-  userName          String
-  college           String?
-  startDate         DateTime
-  endDate           DateTime
-  issueDate         DateTime     @default(now())
-  mode              String
-  amountINR         Int          @default(149)
-  paymentId         String?
-  utrNumber         String?
-  paymentLink       String?
-  paymentScreenshot String?
-  lor               Boolean      @default(true)
-  paymentStatus     String       @default("PENDING")
-  certificate       Certificate?
-  createdAt         DateTime     @default(now())
-  user              User         @relation(fields: [userId], references: [id])
-  course            Course       @relation(fields: [courseId], references: [id])
+  id                     String          @id @default(cuid())
+  orderId                String          @unique
+  userId                 String
+  courseId               String
+  userName               String
+  college                String?
+  startDate              DateTime
+  endDate                DateTime
+  issueDate              DateTime        @default(now())
+  mode                   String
+  amountINR              Int             @default(149)
+  paymentId              String?
+  utrNumber              String?
+  paymentLink            String?
+  paymentScreenshot      String?
+  lor                    Boolean         @default(true)
+  paymentStatus          String          @default("PENDING")
+  certificateStatus      String          @default("PROCESSING")
+  emailDeliveryStatus    String          @default("PENDING")
+  emailRetryCount        Int             @default(0)
+  maxEmailRetries        Int             @default(3)
+  lastEmailError         String?
+  emailMessageId         String?
+  scheduledDeliveryAt    DateTime?
+  certificateGeneratedAt DateTime?
+  emailSentAt            DateTime?
+  certificate            Certificate?
+  certificateJob         CertificateJob?
+  createdAt              DateTime        @default(now())
+  user                   User            @relation(fields: [userId], references: [id])
+  course                 Course          @relation(fields: [courseId], references: [id])
 }
 
 model Certificate {
@@ -66,4 +76,25 @@ model Certificate {
   issuedAt     DateTime   @default(now())
   revoked      Boolean    @default(false)
   enrollment   Enrollment @relation(fields: [enrollmentId], references: [id])
+}
+
+model CertificateJob {
+  id                  String     @id @default(cuid())
+  enrollmentId        String     @unique
+  orderId             String     @unique
+  studentEmail        String
+  status              String     @default("PROCESSING")
+  certNo              String?
+  retryCount          Int        @default(0)
+  maxRetries          Int        @default(3)
+  scheduledAt         DateTime
+  nextRetryAt         DateTime?
+  lockedAt            DateTime?
+  lastError           String?
+  emailMessageId      String?
+  certificateIssuedAt DateTime?
+  emailSentAt         DateTime?
+  createdAt           DateTime   @default(now())
+  updatedAt           DateTime   @updatedAt
+  enrollment          Enrollment @relation(fields: [enrollmentId], references: [id], onDelete: Cascade)
 }

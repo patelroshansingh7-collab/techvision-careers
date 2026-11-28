@@ -1,0 +1,26 @@
+name: Certificate Queue Safety Sweeper
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+jobs:
+  sweep-certificate-queue:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger due certificate generation & email retry queue
+        run: |
+          APP_URL="${{ secrets.APP_URL }}"
+          if [ -z "$APP_URL" ]; then
+            APP_URL="https://techvision-careers.vercel.app"
+          fi
+          SECRET="${{ secrets.CRON_SECRET }}"
+          if [ -z "$SECRET" ]; then
+            echo "CRON_SECRET secret not set in GitHub Actions — skipping remote sweep."
+            exit 0
+          fi
+          curl -sS -X POST "$APP_URL/api/jobs/process-certificate-queue" \
+            -H "Authorization: Bearer $SECRET" \
+            -H "Content-Type: application/json" \
+            -d '{}'
